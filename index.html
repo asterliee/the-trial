@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>The Trial</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, sans-serif; color: #24211e; background: #f4efe4; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { max-width: 39rem; padding: 3rem 1rem; margin: auto; }
+    header { margin-bottom: 1.5rem; }
+    h1, h2 { font-family: Georgia, serif; line-height: 1.05; margin: 0 0 .65rem; }
+    h1 { font-size: clamp(3rem, 12vw, 5rem); letter-spacing: -.065em; }
+    h2 { font-size: 1.75rem; }
+    p { line-height: 1.5; margin: .65rem 0 1rem; overflow-wrap: anywhere; }
+    section { background: #fffcf5; border: 1px solid #d6cbb9; padding: 1.25rem; border-radius: .6rem; margin-bottom: 1rem; }
+    label { display: block; font-weight: 650; margin-bottom: .35rem; }
+    input, textarea { display: block; padding: .7rem; margin-bottom: 1rem; width: 100%; border: 1px solid #887969; border-radius: .3rem; background: white; }
+    button, input, textarea { font: inherit; }
+    button { cursor: pointer; padding: .65rem .85rem; color: white; background: #743328; border: 1px solid #743328; border-radius: .35rem; }
+    button.secondary { color: #743328; background: transparent; }
+    button:disabled { opacity: .55; cursor: default; }
+    .actions { display: flex; gap: .55rem; flex-wrap: wrap; }
+    .muted { color: #5e5349; }
+    #notice { min-height: 1.5rem; color: #743328; }
+    #notice:empty { display: none; }
+    ul { padding-left: 1.3rem; }
+    li { margin-bottom: .4rem; overflow-wrap: anywhere; }
+    .note { border-top: 1px solid #e3d9c8; padding-top: .7rem; white-space: pre-wrap; }
+    :focus-visible { outline: 3px solid #355c80; outline-offset: 3px; }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>The Trial</h1>
+    <p class="muted">Anonymous feedback for 3–8 friends.</p>
+  </header>
+  <section id="entry">
+    <h2>Play with friends</h2>
+    <form id="entry-form">
+      <label for="name">Your name</label>
+      <input id="name" required maxlength="24" autocomplete="nickname">
+      <label for="code">Room code</label>
+      <input id="code" maxlength="10" autocomplete="off" spellcheck="false">
+      <div class="actions">
+        <button id="join" type="submit">Join room</button>
+        <button id="create" type="submit" class="secondary">Create room</button>
+      </div>
+    </form>
+  </section>
+  <section id="invite" hidden>
+    <h2>Invite friends</h2>
+    <p>Room code <strong id="room-code"></strong></p>
+    <button id="copy" type="button" class="secondary">Copy invite link</button>
+    <input id="invite-url" aria-label="Invite link" readonly hidden>
+  </section>
+  <section id="play" hidden></section>
+  <p id="notice" role="status"></p>
+</main>
+<script>
+  'use strict';
+
+  const byId = id => document.getElementById(id);
+  const play = byId('play');
+  const entry = byId('entry');
+  const notice = byId('notice');
+  const sessionKey = 'the-trial-seat';
+  const inviteCode = new URL(location.href).searchParams.get('room') || '';
+  let seat;
+  let state;
+  let busy = false;
+  let polling = false;
+  let draft = '';
+  let pollFailed = false;
+
+  byId('code').value = inviteCode;
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(sessionKey));
+    if (saved?.code === inviteCode) seat = saved;
+  } catch {}
+
+  function add(parent, tag, content, className) {
+    const node = document.createElement(tag);
+    if (content !== undefined) node.textContent = content;
+    if (className) node.className = className;
+    parent.append(node);
+    return node;
+  }
+
+  function action(parent, label, handler) {
+    const button = add(parent, 'button', label);
+    button.type = 'button';
+    button.onclick = handler;
+    return button;
+  }
+
+  function inviteUrl(code) {
+    const url = new URL(location.href);
+    url.searchParams.set('room', code);
+    return url;
+  }
+
+  async function request(input) {
+    const endpoint = '/api/room' + (seat ? '?code=' + encodeURIComponent(seat.code) : '');
+    const headers = {};
+    if (seat) headers.Authorization = 'Bearer ' + seat.token;
+    if (input) headers['Content-Type'] = 'application/json';
+    const response = await fetch(endpoint, {
+      method: input ? 'POST' : 'GET',
+      headers,
+      body: input ? JSON.stringify(input) : undefined,
+      signal: AbortSignal.timeout(10000),
+    });
+    const result = await response.json();
+    if (!response.ok) throw Object.assign(new Error(result.error), { status: response.status });
+    return result;
+  }
+
+  function accept(next) {
+    if (state && state.version >= next.version) return;
+    if (!state || state.round !== next.round || next.phase !== 'writing') draft = '';
+    state = next;
+    render();
+  }
+
+  async function sendMove(input) {
+    if (busy) return;
+    busy = true;
+    notice.textContent = '';
+    try {
+      if (state) {
+        input.match = state.match;
+        input.round = state.round;
+      }
+      const result = await request(input);
+      if (result.token) {
+        seat = { code: result.state.code, token: result.token };
+        try { sessionStorage.setItem(sessionKey, JSON.stringify(seat)); } catch {}
+        history.replaceState(null, '', inviteUrl(seat.code));
+      }
+      accept(result.state);
+    } catch (error) {
+      notice.textContent = error.message;
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function poll() {
+    if (!seat || busy || polling) return;
+    polling = true;
+    try {
+      const result = await request();
+      if (pollFailed) notice.textContent = '';
+      pollFailed = false;
+      accept(result.state);
+    } catch (error) {
+      if (error.status === 404 || error.status === 401) {
+        try { sessionStorage.removeItem(sessionKey); } catch {}
+        seat = undefined;
+        state = undefined;
+        entry.hidden = false;
+        byId('invite').hidden = true;
+        play.hidden = true;
+        notice.textContent = error.message;
+      } else {
+        pollFailed = true;
+        notice.textContent = 'Connection interrupted. Retrying…';
+      }
+    } finally {
+      polling = false;
+    }
+  }
+
+  function nameOf(id) {
+    return state.players.find(player => player.id === id).name;
+  }
+
+  function render() {
+    entry.hidden = true;
+    play.hidden = false;
+    byId('invite').hidden = state.phase !== 'lobby';
+    byId('room-code').textContent = state.code;
+    play.replaceChildren();
+
+    if (state.phase === 'lobby') {
+      add(play, 'h2', 'Lobby');
+      const list = add(play, 'ul');
+      for (const player of state.players) {
+        add(list, 'li', player.name + (player.id === state.me ? ' (you)' : '') + (player.id === state.host ? ' · Host' : ''));
+      }
+      if (state.players.length < 3) add(play, 'p', 'Waiting for at least 3 players.');
+      if (state.host === state.me) {
+        action(play, 'Start game', () => sendMove({ action: 'start' })).disabled = state.players.length < 3;
+      } else if (state.players.length >= 3) add(play, 'p', 'Waiting for the host to start.');
+      return;
+    }
+
+    if (state.phase === 'finished') {
+      add(play, 'h2', 'Game finished');
+      add(play, 'p', 'Everyone has had a turn.');
+      if (state.host === state.me) action(play, 'Play again', () => sendMove({ action: 'start' }));
+      else add(play, 'p', 'The host can start another game.');
+      return;
+    }
+
+    const featured = state.me === state.featured;
+    const name = nameOf(state.featured);
+    add(play, 'h2', featured ? 'Your turn' : name + '’s turn');
+    add(play, 'p', 'Round ' + state.round + ' of ' + state.players.length, 'muted');
+
+    if (state.phase === 'writing') {
+      if (featured) {
+        add(play, 'p', 'Your friends are writing anonymous feedback about you.');
+      } else if (state.submitted) {
+        add(play, 'p', 'You’re done for this round. Waiting for everyone else.');
+      } else {
+        const form = add(play, 'form');
+        const label = add(form, 'label', 'How do you feel about ' + name + '?');
+        label.htmlFor = 'note';
+        const field = add(form, 'textarea');
+        field.id = 'note';
+        field.rows = 4;
+        field.maxLength = 500;
+        field.required = true;
+        field.value = draft;
+        field.oninput = () => { draft = field.value; };
+        const buttons = add(form, 'div', undefined, 'actions');
+        add(buttons, 'button', 'Send anonymously').type = 'submit';
+        action(buttons, 'Pass', () => sendMove({ action: 'pass' })).className = 'secondary';
+        form.onsubmit = event => {
+          event.preventDefault();
+          sendMove({ action: 'note', note: field.value });
+        };
+      }
+      return;
+    }
+
+    if (state.phase === 'ready') {
+      if (featured) {
+        add(play, 'p', 'Open each note, read it aloud on your call, then tell everyone how you see it.');
+        action(play, 'Reveal first note', () => sendMove({ action: 'reveal' }));
+      } else {
+        add(play, 'p', 'Waiting for ' + name + ' to open the notes.');
+      }
+      return;
+    }
+
+    if (state.phase === 'reading') {
+      add(play, 'p', 'Anonymous note ' + state.noteNumber + ' of ' + state.noteCount, 'muted');
+      add(play, 'p', state.note, 'note');
+      if (featured) {
+        add(play, 'p', 'Read the note aloud and respond before continuing.');
+        const label = state.noteNumber === state.noteCount ? 'Finish reading' : 'Next note';
+        action(play, label, () => sendMove({ action: 'next-note', noteNumber: state.noteNumber }));
+      } else {
+        add(play, 'p', 'Give ' + name + ' time to read and respond.');
+      }
+      return;
+    }
+
+    add(play, 'p', 'This round is complete.');
+    if (featured) {
+      const label = state.round === state.players.length ? 'Finish game' : 'Next player';
+      action(play, label, () => sendMove({ action: 'next-round' }));
+    } else {
+      add(play, 'p', 'Waiting for ' + name + ' to end the round.');
+    }
+  }
+
+  byId('entry-form').onsubmit = event => {
+    event.preventDefault();
+    const actionName = event.submitter === byId('create') ? 'create' : 'join';
+    sendMove({ action: actionName, name: byId('name').value, code: byId('code').value });
+  };
+
+  byId('copy').onclick = async () => {
+    const link = inviteUrl(state.code).href;
+    try {
+      await navigator.clipboard.writeText(link);
+      notice.textContent = 'Invite link copied.';
+    } catch {
+      const field = byId('invite-url');
+      field.hidden = false;
+      field.value = link;
+      field.select();
+      notice.textContent = 'Copy the selected invite link.';
+    }
+  };
+
+  if (seat) {
+    entry.hidden = true;
+    poll();
+  }
+  setInterval(poll, 1000);
+</script>
+</body>
+</html>
