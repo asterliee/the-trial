@@ -103,7 +103,8 @@
   }
 
   async function request(input) {
-    const endpoint = '/api/room' + (seat ? '?code=' + encodeURIComponent(seat.code) : '');
+    let endpoint = '/api/room' + (seat ? '?code=' + encodeURIComponent(seat.code) : '');
+    if (!input && seat && state) endpoint += '&since=' + state.version;
     const headers = {};
     if (seat) headers.Authorization = 'Bearer ' + seat.token;
     if (input) headers['Content-Type'] = 'application/json';
@@ -111,7 +112,7 @@
       method: input ? 'POST' : 'GET',
       headers,
       body: input ? JSON.stringify(input) : undefined,
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(input ? 10000 : 30000),
     });
     const result = await response.json();
     if (!response.ok) throw Object.assign(new Error(result.error), { status: response.status });
